@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { Conversation, CheckoutSession } from "../models/types.js";
-import { store } from "../models/store.js";
-import { cartTotal } from "./shop.js";
+import type { Conversation, CheckoutSession } from "../models/types.ts";
+import { store } from "../models/store.ts";
+import { cartTotal } from "./shop.ts";
 
 export function createCheckout(conv: Conversation): CheckoutSession {
   const session: CheckoutSession = {

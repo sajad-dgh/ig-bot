@@ -1,4 +1,4 @@
-import { Conversation, CartItem } from "../models/types.js";
+import type { Conversation, CartItem } from "../models/types.ts";
 
 export function addToCart(conv: Conversation, productId: string, name: string, price: number, qty = 1) {
   const existing = conv.cart.find((c) => c.productId === productId);
