@@ -1,4 +1,4 @@
-import type { Project, Conversation, CheckoutSession } from "./types.ts";
+import { Project, Conversation, CheckoutSession } from "./types.js";
 
 const projects = new Map<string, Project>();
 const conversations = new Map<string, Conversation>();

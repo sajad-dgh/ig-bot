@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { store } from "../models/store.ts";
-import { buildPrompt, detectPurchaseIntent, askAI } from "./ai.ts";
-import { addToCart, formatCart } from "./shop.ts";
-import { createCheckout, advanceToPayment, reviewUrl } from "./payment.ts";
-import { sendDm } from "./messenger.ts";
-import type { Project } from "../models/types.ts";
+import { store } from "../models/store.js";
+import { buildPrompt, detectPurchaseIntent } from "./ai.js";
+import { addToCart, formatCart } from "./shop.js";
+import { createCheckout, advanceToPayment, reviewUrl } from "./payment.js";
+import { sendDm } from "./messenger.js";
+import { Project } from "../models/types.js";
 
 export async function handleIncomingDm(projectId: string, senderId: string, text: string) {
   const project = store.getProject(projectId);
@@ -41,7 +41,7 @@ export async function handleIncomingDm(projectId: string, senderId: string, text
   }
 
   const prompt = buildPrompt(project, conv, text);
-  const reply = await askAI(prompt);
+  const reply = `AI(${project.name}): ${prompt.split("\n").slice(-1)[0]}`;
   if (conv.cart.length) {
     const bag = formatCart(conv);
     const full = `${reply}\n\nShop bag:\n${bag}\nReply "agree" to proceed to payment.`;

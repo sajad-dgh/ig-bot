@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
-import { handleIncomingDm } from "./services/conversation.ts";
-import { store } from "./models/store.ts";
+import { handleIncomingDm } from "./services/conversation.js";
+import { store } from "./models/store.js";
 
 try {
   const env = readFileSync(new URL("../.env", import.meta.url), "utf8");
