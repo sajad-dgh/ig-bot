@@ -1,7 +1,5 @@
 // Chat transport abstraction.
 
-// Independent local provider by default; Meta/IG provider kept for later.
-
 export interface SendResult {
   ok: boolean;
   mocked?: boolean;
@@ -9,25 +7,31 @@ export interface SendResult {
 }
 
 export interface Messenger {
-  sendDm(recipientId: string, text: string): Promise<SendResult>;
+  sendDm(recipientId: string, text: string, opts?: SendOpts): Promise<SendResult>;
+}
+
+export interface SendOpts {
+  pageId?: string;
+  pageAccessToken?: string;
 }
 
 export class ConsoleMessenger implements Messenger {
-  async sendDm(recipientId: string, text: string): Promise<SendResult> {
+  async sendDm(recipientId: string, text: string, _opts?: SendOpts): Promise<SendResult> {
     console.log("[DM -> " + recipientId + "] " + text);
     return { ok: true, mocked: true };
   }
 }
 
 export class MetaMessenger implements Messenger {
-  async sendDm(recipientId: string, text: string): Promise<SendResult> {
-    const token = process.env.ACCESS_TOKEN;
+  async sendDm(recipientId: string, text: string, opts: SendOpts = {}): Promise<SendResult> {
+    const token = opts.pageAccessToken || process.env.ACCESS_TOKEN;
+    const pageId = opts.pageId || process.env.PAGE_ID || "me";
     if (!token) {
       console.log("[DM -> " + recipientId + "] " + text);
       return { ok: true, mocked: true };
     }
     const res = await fetch(
-      "https://graph.facebook.com/v19.0/me/messages?access_token=" + encodeURIComponent(token),
+      "https://graph.facebook.com/v19.0/" + pageId + "/messages?access_token=" + encodeURIComponent(token),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -57,6 +61,6 @@ export function createMessenger(name: ProviderName = (process.env.CHAT_PROVIDER 
 
 export const messenger: Messenger = createMessenger();
 
-export async function sendDm(recipientId: string, text: string): Promise<SendResult> {
-  return messenger.sendDm(recipientId, text);
+export async function sendDm(recipientId: string, text: string, opts?: SendOpts): Promise<SendResult> {
+  return messenger.sendDm(recipientId, text, opts);
 }

@@ -3,13 +3,18 @@ import { store } from "../models/store.ts";
 import { buildPrompt, detectPurchaseIntent, askAI } from "./ai.ts";
 import { addToCart, formatCart } from "./shop.ts";
 import { createCheckout, advanceToPayment, reviewUrl } from "./payment.ts";
-import { sendDm } from "./messenger.ts";
+import { sendDm, type SendOpts } from "./messenger.ts";
 import type { Project } from "../models/types.ts";
 
-export async function handleIncomingDm(projectId: string, senderId: string, text: string) {
+export async function handleIncomingDm(
+  projectId: string,
+  senderId: string,
+  text: string,
+  opts: { pageId?: string; pageAccessToken?: string } = {}
+) {
   const project = store.getProject(projectId);
   if (!project) {
-    await sendDm(senderId, "Project not configured.");
+    await sendDm(senderId, "Project not configured.", opts);
     return;
   }
 
@@ -29,12 +34,11 @@ export async function handleIncomingDm(projectId: string, senderId: string, text
     conv.history.push({ role: "assistant", text: msg });
     conv.state = "payment_pending";
     store.setConversation(conv);
-    await sendDm(senderId, msg);
+    await sendDm(senderId, msg, opts);
     return;
   }
 
   if (detectPurchaseIntent(text)) {
-    // naive: add first catalog item as demo
     const item = project.catalog[0];
     if (item) addToCart(conv, item.id, item.name, item.price);
     conv.state = "browsing";
@@ -48,11 +52,11 @@ export async function handleIncomingDm(projectId: string, senderId: string, text
     conv.history.push({ role: "assistant", text: full });
     conv.state = "cart_review";
     store.setConversation(conv);
-    await sendDm(senderId, full);
+    await sendDm(senderId, full, opts);
     return;
   }
 
   conv.history.push({ role: "assistant", text: reply });
   store.setConversation(conv);
-  await sendDm(senderId, reply);
+  await sendDm(senderId, reply, opts);
 }
