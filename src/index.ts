@@ -107,7 +107,7 @@ const server = createServer(async (req, res) => {
             const text = msg.message?.text;
             if (!senderId || !text) continue;
             console.error("[WEBHOOK] DM from", senderId, "on page", pageId, ":", text);
-            await handleIncomingDm(page.project_id, senderId, text, {
+            await handleIncomingDm(page.projectId, senderId, text, {
               pageId,
               pageAccessToken: page.pageAccessToken,
             });
