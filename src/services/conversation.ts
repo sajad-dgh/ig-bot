@@ -25,6 +25,7 @@ export async function handleIncomingDm(
     store.setConversation(conv);
   }
 
+  const prompt = buildPrompt(project, conv, text);
   conv.history.push({ role: "user", text });
 
   if (/agree|yes.*pay|checkout|pay now/i.test(text) && conv.state === "cart_review") {
@@ -33,8 +34,8 @@ export async function handleIncomingDm(
     const msg = `Review your bag: ${reviewUrl(session)}\nThen pay: ${session.paymentUrl}`;
     conv.history.push({ role: "assistant", text: msg });
     conv.state = "payment_pending";
-    store.setConversation(conv);
     await sendDm(senderId, msg, opts);
+    store.setConversation(conv);
     return;
   }
 
@@ -44,19 +45,18 @@ export async function handleIncomingDm(
     conv.state = "browsing";
   }
 
-  const prompt = buildPrompt(project, conv, text);
   const reply = await askAI(prompt);
   if (conv.cart.length) {
     const bag = formatCart(conv);
     const full = `${reply}\n\nShop bag:\n${bag}\nReply "agree" to proceed to payment.`;
     conv.history.push({ role: "assistant", text: full });
     conv.state = "cart_review";
-    store.setConversation(conv);
     await sendDm(senderId, full, opts);
+    store.setConversation(conv);
     return;
   }
 
   conv.history.push({ role: "assistant", text: reply });
-  store.setConversation(conv);
   await sendDm(senderId, reply, opts);
+  store.setConversation(conv);
 }

@@ -1,21 +1,15 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { enqueue, drain } from "./services/inbox.ts";
+import { version, subscribe } from "./services/meta.ts";
 import { randomUUID } from "node:crypto";
-import { handleIncomingDm } from "./services/conversation.ts";
+
 import { store } from "./models/store.ts";
 
-try {
-  const env = readFileSync(new URL("../.env", import.meta.url), "utf8");
-  for (const line of env.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq === -1) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (!(key in process.env)) process.env[key] = val;
-  }
-} catch {}
+for (const key of ["VERIFY_TOKEN", "META_APP_SECRET", "OPENAI_API_KEY"]) {
+  if (!process.env[key]) throw new Error("Missing " + key);
+}
+setInterval(() => void drain().catch(console.error), 1000).unref();
 
 // ---------- OAuth state store (10 min expiry) ----------
 const oauthStates = new Map<string, { expiresAt: number }>();
@@ -55,30 +49,22 @@ store.setProject({
   ],
 });
 
-// ---------- Meta subscribe helper ----------
-async function subscribePageToWebhook(pageId: string, pageAccessToken: string): Promise<boolean> {
-  try {
-    const res = await fetch(
-      `https://graph.facebook.com/v19.0/${pageId}/subscribed_apps?access_token=${encodeURIComponent(pageAccessToken)}`,
-      { method: "POST" }
-    );
-    return res.ok;
-  } catch (e) {
-    console.error("subscribePageToWebhook failed:", e);
-    return false;
-  }
-}
-
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://localhost");
   const path = url.pathname;
 
+  if ((path.startsWith("/api/") || path === "/auth/meta") &&
+      (!process.env.ADMIN_TOKEN || req.headers.authorization !== "Bearer " + process.env.ADMIN_TOKEN)) {
+    json(res, 403, { error: "forbidden" });
+    return;
+  }
+
   // ---------- Webhook GET verification ----------
-  if (req.method === "GET" && path.startsWith("/webhook/instagram")) {
+  if (req.method === "GET" && path === "/webhook/instagram") {
     const mode = url.searchParams.get("hub.mode");
     const token = url.searchParams.get("hub.verify_token");
     const challenge = url.searchParams.get("hub.challenge");
-    if (mode === "subscribe" && token === process.env.VERIFY_TOKEN) {
+    if (mode === "subscribe" && challenge && token === process.env.VERIFY_TOKEN) {
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end(challenge ?? "");
       return;
@@ -91,45 +77,25 @@ const server = createServer(async (req, res) => {
   // ---------- Webhook POST (multi-page) ----------
   if (req.method === "POST" && path === "/webhook/instagram") {
     try {
-      const body = await readBody(req);
-      const payload = JSON.parse(body);
-
-      if (payload.object === "instagram") {
-        for (const entry of payload.entry ?? []) {
-          const pageId = entry.id;
-          const page = store.getPage(pageId);
-          if (!page) {
-            console.error("[WEBHOOK] no registered page for pageId:", pageId);
-            continue;
-          }
-          for (const msg of entry.messaging ?? []) {
-            const senderId = msg.sender?.id;
-            const text = msg.message?.text;
-            if (!senderId || !text) continue;
-            console.error("[WEBHOOK] DM from", senderId, "on page", pageId, ":", text);
-            await handleIncomingDm(page.projectId, senderId, text, {
-              pageId,
-              pageAccessToken: page.pageAccessToken,
-            });
-          }
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
-        return;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 1024 * 1024) { json(res, 413, { error: "too_large" }); return; }
+        chunks.push(Buffer.from(chunk));
       }
-
-      // Legacy custom payload
-      const projectId = payload.projectId;
-      const senderId = payload.senderId;
-      const text = payload.text;
-      await handleIncomingDm(projectId, senderId, text);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    } catch (e) {
-      console.error("[WEBHOOK] error:", e);
-      res.writeHead(400);
-      res.end(String(e));
+      const body = Buffer.concat(chunks);
+      const expected = createHmac("sha256", process.env.META_APP_SECRET!).update(body).digest();
+      const signature = req.headers["x-hub-signature-256"];
+      if (typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/.test(signature) ||
+          !timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) {
+        json(res, 403, { error: "invalid_signature" }); return;
+      }
+      enqueue(JSON.parse(body.toString("utf8")));
+      json(res, 200, { ok: true });
+      void drain().catch(console.error);
+    } catch (error) {
+      json(res, error instanceof SyntaxError ? 400 : 500, { error: "webhook_failed" });
     }
     return;
   }
@@ -151,7 +117,7 @@ const server = createServer(async (req, res) => {
       response_type: "code",
       state,
     });
-    res.writeHead(302, { Location: `https://www.facebook.com/v19.0/dialog/oauth?${params}` });
+    res.writeHead(302, { Location: `https://www.facebook.com/${version}/dialog/oauth?${params}` });
     res.end();
     return;
   }
@@ -178,7 +144,7 @@ const server = createServer(async (req, res) => {
 
     try {
       const tokenRes = await fetch(
-        `https://graph.facebook.com/v19.0/oauth/access_token?` +
+        `https://graph.facebook.com/${version}/oauth/access_token?` +
         `client_id=${encodeURIComponent(appId)}&` +
         `client_secret=${encodeURIComponent(appSecret)}&` +
         `redirect_uri=${encodeURIComponent(callbackUrl)}&` +
@@ -191,7 +157,7 @@ const server = createServer(async (req, res) => {
       }
 
       const llRes = await fetch(
-        `https://graph.facebook.com/v19.0/oauth/access_token?` +
+        `https://graph.facebook.com/${version}/oauth/access_token?` +
         `grant_type=fb_exchange_token&` +
         `client_id=${encodeURIComponent(appId)}&` +
         `client_secret=${encodeURIComponent(appSecret)}&` +
@@ -200,7 +166,7 @@ const server = createServer(async (req, res) => {
       const llData = await llRes.json();
 
       const pagesRes = await fetch(
-        `https://graph.facebook.com/v19.0/me/accounts?access_token=${encodeURIComponent(llData.access_token)}`
+        `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,instagram_business_account&access_token=${encodeURIComponent(llData.access_token)}`
       );
       const pagesData = await pagesRes.json();
 
@@ -211,7 +177,7 @@ const server = createServer(async (req, res) => {
           id: p.id,
           name: p.name,
           accessToken: p.access_token,
-          instagramAccountId: p.instagram_business_account,
+          instagramAccountId: p.instagram_business_account?.id,
         })),
       });
       return;
@@ -232,17 +198,17 @@ const server = createServer(async (req, res) => {
     try {
       const body = JSON.parse(await readBody(req));
       const { pageId, pageAccessToken, instagramAccountId, projectId } = body;
-      if (!pageId || !pageAccessToken) {
-        json(res, 400, { error: "pageId and pageAccessToken required" });
+      if (!pageId || !pageAccessToken || !instagramAccountId) {
+        json(res, 400, { error: "pageId, instagramAccountId and pageAccessToken required" });
         return;
       }
       const page = store.setPage({
         pageId,
         pageAccessToken,
         instagramAccountId: instagramAccountId ?? undefined,
-        projectId: projectId ?? undefined,
+        projectId: projectId ?? "p1",
       });
-      await subscribePageToWebhook(pageId, pageAccessToken);
+      await subscribe(pageId, pageAccessToken);
       json(res, 200, { ok: true, page });
       return;
     } catch (e) {
@@ -319,4 +285,5 @@ const server = createServer(async (req, res) => {
   res.end("not found");
 });
 
-server.listen(3001, () => console.log("ig-bot listening on 3001"));
+const port = Number(process.env.PORT || 3001);
+server.listen(port, () => console.log("ig-bot listening on", port));

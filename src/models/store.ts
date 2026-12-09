@@ -1,13 +1,14 @@
-import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Project, Conversation, CheckoutSession, CartItem } from "./types.ts";
 
 const dbPath = join(process.cwd(), "ig-bot.db");
-const db = new Database(dbPath);
+export const db = new DatabaseSync(process.env.DB_PATH || dbPath);
 
-db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
+db.exec("PRAGMA busy_timeout = 5000");
+db.exec("PRAGMA journal_mode = WAL");
+db.exec("PRAGMA foreign_keys = ON");
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS projects (

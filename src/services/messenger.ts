@@ -1,3 +1,5 @@
+import { graph } from "./meta.ts";
+
 // Chat transport abstraction.
 
 export interface SendResult {
@@ -24,43 +26,22 @@ export class ConsoleMessenger implements Messenger {
 
 export class MetaMessenger implements Messenger {
   async sendDm(recipientId: string, text: string, opts: SendOpts = {}): Promise<SendResult> {
-    const token = opts.pageAccessToken || process.env.ACCESS_TOKEN;
-    const pageId = opts.pageId || process.env.PAGE_ID || "me";
-    if (!token) {
-      console.log("[DM -> " + recipientId + "] " + text);
-      return { ok: true, mocked: true };
+    if (!opts.pageId || !opts.pageAccessToken) throw new Error("Missing linked Page credentials");
+    if (Buffer.byteLength(text) >= 1000) {
+      let shortened = "";
+      for (const char of text) {
+        if (Buffer.byteLength(shortened + char) > 996) break;
+        shortened += char;
+      }
+      text = shortened.trimEnd() + "…";
     }
-    const res = await fetch(
-      "https://graph.facebook.com/v19.0/" + pageId + "/messages?access_token=" + encodeURIComponent(token),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ recipient: { id: recipientId }, message: { text } }),
-      },
-    );
-    if (!res.ok) {
-      const err = await res.text();
-      console.error("sendDm failed:", err);
-      return { ok: false, error: err };
-    }
+    const result = await graph(opts.pageId + "/messages", opts.pageAccessToken, {
+      recipient: { id: recipientId }, message: { text },
+    });
+    if (!result.message_id) throw new Error("Meta did not confirm delivery to the Send API");
     return { ok: true };
   }
 }
 
-export type ProviderName = "console" | "instagram";
-
-export function createMessenger(name: ProviderName = (process.env.CHAT_PROVIDER as ProviderName) || "console"): Messenger {
-  switch (name) {
-    case "instagram":
-      return new MetaMessenger();
-    case "console":
-    default:
-      return new ConsoleMessenger();
-  }
-}
-
-export const messenger: Messenger = createMessenger();
-
-export async function sendDm(recipientId: string, text: string, opts?: SendOpts): Promise<SendResult> {
-  return messenger.sendDm(recipientId, text, opts);
-}
+export const messenger = new MetaMessenger();
+export const sendDm = messenger.sendDm.bind(messenger);

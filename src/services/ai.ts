@@ -2,30 +2,33 @@ import type { Project, Conversation } from "../models/types.ts";
 
 export function buildPrompt(project: Project, conv: Conversation, userText: string) {
   return [
-    "You are " + project.name + " AI admin. Character: " + project.character,
-    "Catalog: " + project.catalog.map((p) => p.name + " (" + p.id + ") $" + p.price).join(", "),
-    "Conversation history: " + conv.history.map((h) => h.role + ": " + h.text).join(" | "),
-    "User said: " + userText,
-    "Reply helpfully. If user wants to buy, propose adding items to shop bag.",
-  ].join("\n");
+    { role: "system", content: `You are ${project.name}'s Instagram assistant. Character: ${project.character}.
+Reply in the user's language in one or two short sentences. Use only the supplied catalog for product and price information.
+Catalog: ${JSON.stringify(project.catalog)}` },
+    ...conv.history.slice(-12).map(({ role, text }) => ({ role, content: text })),
+    { role: "user", content: userText },
+  ];
 }
 
 export function detectPurchaseIntent(text: string) {
   return /buy|purchase|order|shop|bag|cart/i.test(text);
 }
 
-export async function askAI(prompt: string): Promise<string> {
+export async function askAI(messages: ReturnType<typeof buildPrompt>): Promise<string> {
   const key = process.env.OPENAI_API_KEY;
-  if (!key) return "AI not configured.";
+  if (!key) throw new Error("Missing OPENAI_API_KEY");
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
+    signal: AbortSignal.timeout(30000),
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
     body: JSON.stringify({
-      model: "gpt-4o-mini",
-      messages: [{ role: "user", content: prompt }],
+      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+      messages,
     }),
   });
-  if (!res.ok) return "AI error: " + (await res.text());
+  if (!res.ok) throw new Error("OpenAI HTTP " + res.status);
   const data = await res.json();
-  return data?.choices?.[0]?.message?.content ?? "";
+  const reply = data?.choices?.[0]?.message?.content?.trim();
+  if (!reply) throw new Error("OpenAI returned an empty reply");
+  return reply;
 }
