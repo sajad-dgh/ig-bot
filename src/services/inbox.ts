@@ -1,56 +1,90 @@
-import { db, store } from "../models/store.ts";
+import { db, transaction } from "../models/store.ts";
 import { handleIncomingDm } from "./conversation.ts";
+import { blockedByDeletion, deleteFromDm, numericId, registeredPage, unsend, wasUnsent } from "./privacy.ts";
+import { withinWindow } from "./policy.ts";
 
-db.exec(`CREATE TABLE IF NOT EXISTS dm_inbox (
-  account TEXT NOT NULL, mid TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-  due INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account, mid))`);
-const pageLookup = db.prepare("SELECT page_id FROM pages WHERE instagram_account_id = ?");
-const insert = db.prepare("INSERT OR IGNORE INTO dm_inbox(account,mid,sender,text) VALUES(?,?,?,?)");
+const insert = db.prepare(`INSERT OR IGNORE INTO dm_inbox(account,mid,sender,text,received,scoped)
+  SELECT ?,?,?,?,?,1 WHERE NOT EXISTS (SELECT 1 FROM dm_inbox WHERE scoped=0 AND account IN (?,?) AND mid=?)`);
+const deletionCommand = /^\s*delete my data[.!]*\s*$/i;
 
 export function enqueue(payload: any) {
-  if (payload?.object !== "instagram") return;
-  for (const entry of payload.entry ?? []) {
-    if (typeof entry?.id !== "string") continue;
-    if (!pageLookup.get(entry.id)) {
-      console.warn("Ignoring unregistered Instagram account", entry.id);
+  if (payload?.object !== "instagram" || !Array.isArray(payload.entry)) return;
+  for (const entry of payload.entry) {
+    if (!numericId(entry?.id) || !Array.isArray(entry.messaging)) continue;
+    const page = registeredPage(entry.id);
+    if (!page) {
+      console.warn("Ignoring unregistered or ambiguous Instagram account");
       continue;
     }
-    for (const event of entry.messaging ?? []) {
+    const account = page.instagramAccountId as string;
+    for (const event of entry.messaging) {
       const message = event?.message;
       const sender = event?.sender?.id;
-      if (!message || message.is_echo || message.is_deleted || sender === entry.id ||
-          event.recipient?.id !== entry.id || typeof sender !== "string" ||
-          typeof message.mid !== "string" || !message.mid ||
-          typeof message.text !== "string" || !message.text.trim()) continue;
-      insert.run(entry.id, message.mid, sender, message.text);
+      const recipient = event?.recipient?.id;
+      const mid = message?.mid;
+      if (!numericId(sender) || !numericId(recipient) || typeof mid !== "string" || !mid || mid.length > 1024) continue;
+      const fromAccount = sender === account || sender === page.pageId;
+      const toAccount = recipient === account || recipient === page.pageId;
+      if (fromAccount === toAccount) continue;
+      const now = Date.now();
+      if (message.is_deleted === true) {
+        unsend(account, entry.id, mid, now);
+      } else if (!fromAccount && !message.is_echo && typeof message.text === "string" &&
+                 message.text.trim() && withinWindow(event.timestamp, now)) {
+        if (deletionCommand.test(message.text)) {
+          deleteFromDm(account, sender, event.timestamp, mid, now);
+        } else {
+          transaction(() => {
+            if (!wasUnsent(account, mid) && !blockedByDeletion(account, sender, event.timestamp)) {
+              insert.run(account, mid, sender, message.text, event.timestamp, account, page.pageId, mid);
+            }
+          });
+        }
+      }
     }
   }
 }
 
-const next = db.prepare(`SELECT rowid,* FROM dm_inbox AS job WHERE state='pending' AND due<=?
+const next = db.prepare(`SELECT rowid,* FROM dm_inbox AS job WHERE state='pending' AND scoped=1 AND due<=?
   AND NOT EXISTS(SELECT 1 FROM dm_inbox AS prior WHERE prior.account=job.account
     AND prior.sender=job.sender AND prior.state='pending' AND prior.rowid<job.rowid)
   ORDER BY rowid LIMIT 1`);
+const isProcessing = db.prepare("SELECT 1 FROM dm_inbox WHERE account=? AND mid=? AND state='processing'");
+const setState = db.prepare("UPDATE dm_inbox SET state=?,text='' WHERE account=? AND mid=? AND state='processing'");
 let working = false;
 export async function drain() {
   if (working) return;
   working = true;
   try {
     for (;;) {
-      const job = next.get(Date.now());
+      const job = transaction(() => {
+        const row = next.get(Date.now());
+        if (row) db.prepare("UPDATE dm_inbox SET state='processing' WHERE rowid=?").run(row.rowid);
+        return row;
+      });
       if (!job) break;
+      const account = String(job.account), sender = String(job.sender), mid = String(job.mid);
+      if (!withinWindow(job.received)) {
+        setState.run("expired", account, mid);
+        continue;
+      }
+      let attemptedSend = false;
       try {
-        const row = pageLookup.get(job.account);
-        const page = row && store.getPage(String(row.page_id));
-        if (!page?.projectId) throw new Error("Account has no project");
-        await handleIncomingDm(page.projectId, String(job.sender), String(job.text), page);
-        db.prepare("UPDATE dm_inbox SET state='sent',text='' WHERE rowid=?").run(job.rowid);
-      } catch (error) {
+        const page = registeredPage(account);
+        if (!page?.projectId || page.instagramAccountId !== account) throw new Error("Account has no project");
+        const result = await handleIncomingDm(account, page.projectId, sender, String(job.text), {
+          pageId: page.pageId, pageAccessToken: page.pageAccessToken, mid, receivedAt: job.received,
+          isCurrent: () => !!isProcessing.get(account, mid),
+          onAttempt: () => { attemptedSend = true; },
+        });
+        setState.run(result, account, mid);
+      } catch {
         const attempts = Number(job.attempts) + 1;
-        db.prepare("UPDATE dm_inbox SET state=?, attempts=?, due=? WHERE rowid=?")
-          .run(attempts >= 5 ? "failed" : "pending", attempts, Date.now() + 5000 * 2 ** attempts, job.rowid);
-        console.error("DM attempt", attempts, "for inbox row", job.rowid, error instanceof Error ? error.message : "failed");
+        if (attemptedSend || attempts >= 5) setState.run("failed", account, mid);
+        else db.prepare(`UPDATE dm_inbox SET state='pending',attempts=?,due=?
+          WHERE account=? AND mid=? AND state='processing'`)
+          .run(attempts, Date.now() + 5000 * 2 ** attempts, account, mid);
+        console.error("Inbox processing attempt failed", attempts);
       }
     }
   } finally {
