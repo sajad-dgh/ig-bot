@@ -7,6 +7,9 @@ import { cleanup, deletionStatus, pendingDeletions, recordMetaRequest, resolveDe
 import { cleanupMinutes, historyDays, inboxHours, requestDays } from "./services/policy.ts";
 import { askAI, buildPrompt } from "./services/ai.ts";
 import { defaultBusiness, defaultPersonality, type AssistantPersonality, type BusinessProfile } from "./models/types.ts";
+import { customerApi, issueInvite } from "./services/zernio-dashboard.ts";
+import { receiveZernio, drainZernio } from "./services/zernio-webhooks.ts";
+import { createCustomerInvitation, handleAuthRequest, isTrustedDashboardOrigin, resolveAuthenticatedCustomer } from "./services/auth.ts";
 
 for (const key of ["VERIFY_TOKEN", "META_APP_SECRET", "OPENAI_API_KEY"]) {
   if (!process.env[key]) throw new Error("Missing " + key);
@@ -16,10 +19,22 @@ if (publicUrl.protocol !== "https:" || publicUrl.username || publicUrl.password 
     publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) {
   throw new Error("PUBLIC_BASE_URL must be an HTTPS origin");
 }
+const zernioDashboardUrl = new URL(process.env.ZERNIO_DASHBOARD_ORIGIN || publicUrl.origin);
+if ((zernioDashboardUrl.protocol !== "https:" &&
+     !(zernioDashboardUrl.protocol === "http:" && ["localhost", "127.0.0.1"].includes(zernioDashboardUrl.hostname))) ||
+    zernioDashboardUrl.username || zernioDashboardUrl.password || zernioDashboardUrl.pathname !== "/" ||
+    zernioDashboardUrl.search || zernioDashboardUrl.hash) {
+  throw new Error("ZERNIO_DASHBOARD_ORIGIN must be an HTTPS origin (HTTP localhost allowed for development)");
+}
 const listening = process.env.SKIP_LISTEN !== "1";
 if (listening) {
   if (retentionEnabled) cleanup();
-  setInterval(() => void drain().catch(() => console.error("Inbox drain failed")), 1000).unref();
+  if (process.env.INSTAGRAM_PROVIDER !== "zernio") {
+    setInterval(() => void drain().catch(() => console.error("Inbox drain failed")), 1000).unref();
+  }
+  if (process.env.INSTAGRAM_PROVIDER === "zernio") {
+    setInterval(() => void drainZernio().catch(() => console.error("Zernio inbox drain failed")), 500).unref();
+  }
   if (retentionEnabled) {
     setInterval(() => {
       try { cleanup(); } catch { console.error("Retention cleanup failed"); }
@@ -50,6 +65,10 @@ function json(res: any, status: number, data: any) {
 }
 
 async function readBody(req: any, limit = 64 * 1024): Promise<string> {
+  return (await readRawBody(req, limit)).toString("utf8");
+}
+
+async function readRawBody(req: any, limit = 64 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -58,7 +77,7 @@ async function readBody(req: any, limit = 64 * 1024): Promise<string> {
     if (size > limit) throw new BodyTooLarge();
     chunks.push(bytes);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 
 function html(res: any, status: number, title: string, content: string) {
@@ -183,6 +202,26 @@ function dashboardProjectId(url?: URL): string | undefined {
   return projectIds.values().next().value ?? "p1";
 }
 
+function scopedProjectId(customer: ReturnType<typeof resolveAuthenticatedCustomer>, url: URL): string | undefined {
+  if (!customer) return dashboardProjectId(url);
+  const requested = url.searchParams.getAll("projectId");
+  if (requested.length > 1 || (requested.length === 1 && requested[0] !== customer.projectId)) return;
+  return customer.projectId;
+}
+
+function customerApiPath(method: string, path: string): boolean {
+  return (method === "GET" && ["/api/pages", "/api/projects", "/api/assistant/personality", "/api/business/profile",
+    "/api/assistant/settings", "/api/instagram/connection"].includes(path)) ||
+    (method === "GET" && /^\/api\/projects\/[\w-]{1,128}$/.test(path)) ||
+    (["PUT", "POST"].includes(method) && ["/api/assistant/personality", "/api/business/profile", "/api/assistant/settings",
+      "/api/assistant/preview"].includes(path));
+}
+
+db.exec(`CREATE TABLE IF NOT EXISTS project_settings (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id), settings TEXT NOT NULL, updated_at INTEGER NOT NULL
+)`);
+const defaultRuntimeSettings = { isActive: false, respondToDms: true, respondToStoryReplies: true, offHoursAutoNotice: true };
+
 const previewQuota = { minuteStarted: 0, minuteCount: 0, dayStarted: 0, dayCount: 0, inFlight: 0 };
 
 function takePreviewSlot(now = Date.now()): boolean {
@@ -214,24 +253,88 @@ export async function handleRequest(req: any, res: any) {
     return;
   }
 
+  if (req.method === "POST" && path === "/api/webhooks/zernio") {
+    if (process.env.INSTAGRAM_PROVIDER !== "zernio") { json(res, 404, { error: "provider_disabled" }); return; }
+    try {
+      const raw = await readRawBody(req, 1024 * 1024);
+      const status = receiveZernio(req.headers, raw);
+      if (status === 204) {
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+        void drainZernio().catch(() => console.error("Zernio inbox drain failed"));
+      } else json(res, status, { error: status === 401 ? "invalid_signature_or_timestamp" : status === 503 ? "event_persistence_failed" : "invalid_event" });
+    } catch (error) {
+      json(res, error instanceof BodyTooLarge ? 413 : 400, { error: "invalid_event" });
+    }
+    return;
+  }
+
+  if (path.startsWith("/api/zernio/")) {
+    if (process.env.INSTAGRAM_PROVIDER !== "zernio") { json(res, 404, { error: "provider_disabled" }); return; }
+    if (req.method === "POST" && path === "/api/zernio/invite") {
+      if (!process.env.ADMIN_TOKEN || req.headers.authorization !== "Bearer " + process.env.ADMIN_TOKEN) {
+        json(res, 403, { error: "forbidden" }); return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 16 * 1024));
+        if (typeof body?.projectId !== "string" || !store.getProject(body.projectId)) { json(res, 404, { error: "project_not_found" }); return; }
+        json(res, 200, issueInvite(body.projectId));
+      } catch (error) {
+        json(res, error instanceof BodyTooLarge ? 413 : error instanceof SyntaxError ? 400 : 500, { error: "invite_failed" });
+      }
+      return;
+    }
+    if (["POST", "DELETE"].includes(req.method) && !isTrustedDashboardOrigin(req, zernioDashboardUrl.origin)) {
+      json(res, 403, { error: "same_origin_required" }); return;
+    }
+    await customerApi(req, res, url, zernioDashboardUrl.origin, readBody);
+    return;
+  }
+
+  if (path.startsWith("/api/auth/") || path === "/api/account/profile") {
+    if (req.method === "POST" && path === "/api/auth/invitations") {
+      if (!process.env.ADMIN_TOKEN || req.headers.authorization !== "Bearer " + process.env.ADMIN_TOKEN) {
+        json(res, 403, { error: "forbidden" }); return;
+      }
+      if (!isTrustedDashboardOrigin(req, zernioDashboardUrl.origin) || req.headers["content-type"]?.split(";")[0] !== "application/json") {
+        json(res, 403, { error: "same_origin_json_required" }); return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 16 * 1024));
+        json(res, 200, createCustomerInvitation(body?.phoneNumber, body?.projectId));
+      } catch (error) {
+        json(res, error instanceof BodyTooLarge ? 413 : error instanceof SyntaxError ? 400 :
+          typeof (error as any)?.status === "number" ? (error as any).status : 500,
+          { error: typeof (error as any)?.code === "string" ? (error as any).code : "invitation_failed" });
+      }
+      return;
+    }
+    await handleAuthRequest(req, res, url, zernioDashboardUrl.origin, readBody);
+    return;
+  }
+
   const publicPreview = req.method === "POST" && path === "/api/assistant/preview";
-  if (!publicPreview && (path.startsWith("/api/") || path === "/auth/meta") &&
-      (!process.env.ADMIN_TOKEN || req.headers.authorization !== "Bearer " + process.env.ADMIN_TOKEN)) {
+  const authenticatedCustomer = resolveAuthenticatedCustomer(req);
+  const adminAuthorized = !!process.env.ADMIN_TOKEN && req.headers.authorization === "Bearer " + process.env.ADMIN_TOKEN;
+  const customerScoped = !!authenticatedCustomer && customerApiPath(req.method, path);
+  if (!publicPreview && (path.startsWith("/api/") || path === "/auth/meta") && !adminAuthorized && !customerScoped) {
     json(res, 403, { error: "forbidden" });
     return;
   }
 
   if (req.method === "GET" && path === "/api/assistant/personality") {
-    const projectId = dashboardProjectId(url);
+    const projectId = scopedProjectId(authenticatedCustomer, url);
     if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
     json(res, 200, store.getProject(projectId)?.personality ?? defaultPersonality);
     return;
   }
   if (req.method === "PUT" && path === "/api/assistant/personality") {
     try {
-      const personality = parsePersonality(JSON.parse(await readBody(req, 128 * 1024)));
+      const body = JSON.parse(await readBody(req, 128 * 1024));
+      if (authenticatedCustomer && body && "projectId" in body) { json(res, 400, { error: "project_scope_is_server_assigned" }); return; }
+      const personality = parsePersonality(body);
       if (!personality) { json(res, 400, { error: "invalid_personality" }); return; }
-      const projectId = dashboardProjectId(url);
+      const projectId = scopedProjectId(authenticatedCustomer, url);
       if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
       const project = store.getProject(projectId);
       if (!project) { json(res, 500, { error: "project_not_configured" }); return; }
@@ -244,16 +347,18 @@ export async function handleRequest(req: any, res: any) {
   }
 
   if (req.method === "GET" && path === "/api/business/profile") {
-    const projectId = dashboardProjectId(url);
+    const projectId = scopedProjectId(authenticatedCustomer, url);
     if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
     json(res, 200, store.getProject(projectId)?.business ?? defaultBusiness);
     return;
   }
   if (req.method === "PUT" && path === "/api/business/profile") {
     try {
-      const business = parseBusiness(JSON.parse(await readBody(req, 128 * 1024)));
+      const body = JSON.parse(await readBody(req, 128 * 1024));
+      if (authenticatedCustomer && body && "projectId" in body) { json(res, 400, { error: "project_scope_is_server_assigned" }); return; }
+      const business = parseBusiness(body);
       if (!business || !business.businessName) { json(res, 400, { error: "invalid_business_profile" }); return; }
-      const projectId = dashboardProjectId(url);
+      const projectId = scopedProjectId(authenticatedCustomer, url);
       if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
       const project = store.getProject(projectId);
       if (!project) { json(res, 500, { error: "project_not_configured" }); return; }
@@ -261,6 +366,50 @@ export async function handleRequest(req: any, res: any) {
       json(res, 200, business);
     } catch (error) {
       json(res, error instanceof BodyTooLarge ? 413 : 400, { error: "invalid_business_profile" });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && path === "/api/instagram/connection") {
+    const projectId = scopedProjectId(authenticatedCustomer, url);
+    if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
+    if (process.env.INSTAGRAM_PROVIDER === "zernio") {
+      const account = db.prepare(`SELECT username,status,updated_at FROM zernio_accounts
+        WHERE project_id=? AND status='connected' ORDER BY updated_at DESC LIMIT 1`).get(projectId);
+      json(res, 200, { username: account?.username ?? "", status: account ? "connected" : "disconnected", isSimulated: false,
+        ...(account ? { connectedAt: new Date(Number(account.updated_at)).toISOString() } : {}) });
+    } else {
+      const page = store.getPages().find((item) => item.projectId === projectId && item.instagramAccountId);
+      json(res, 200, { username: "", status: page ? "connected" : "disconnected", metaPageName: page?.pageId, isSimulated: false });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && path === "/api/assistant/settings") {
+    const projectId = scopedProjectId(authenticatedCustomer, url);
+    if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
+    const row = db.prepare("SELECT settings FROM project_settings WHERE project_id=?").get(projectId);
+    let settings = defaultRuntimeSettings;
+    try { if (row) settings = { ...defaultRuntimeSettings, ...JSON.parse(String(row.settings)) }; } catch { /* retain defaults */ }
+    json(res, 200, settings);
+    return;
+  }
+
+  if (req.method === "PUT" && path === "/api/assistant/settings") {
+    try {
+      const body = JSON.parse(await readBody(req, 8 * 1024));
+      if (authenticatedCustomer && body && "projectId" in body) { json(res, 400, { error: "project_scope_is_server_assigned" }); return; }
+      const keys = Object.keys(defaultRuntimeSettings) as (keyof typeof defaultRuntimeSettings)[];
+      if (!body || keys.some((key) => typeof body[key] !== "boolean")) { json(res, 400, { error: "invalid_settings" }); return; }
+      const settings = Object.fromEntries(keys.map((key) => [key, body[key]]));
+      const projectId = scopedProjectId(authenticatedCustomer, url);
+      if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
+      db.prepare(`INSERT INTO project_settings(project_id,settings,updated_at) VALUES (?,?,?)
+        ON CONFLICT(project_id) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at`)
+        .run(projectId, JSON.stringify(settings), Date.now());
+      json(res, 200, settings);
+    } catch (error) {
+      json(res, error instanceof BodyTooLarge ? 413 : error instanceof SyntaxError ? 400 : 500, { error: "invalid_settings" });
     }
     return;
   }
@@ -275,7 +424,7 @@ export async function handleRequest(req: any, res: any) {
       const question = boundedText(body?.question, 2000);
       const history = parsePreviewHistory(body?.history);
       if (!personality || !business || !question || !history) { json(res, 400, { error: "invalid_preview_request" }); return; }
-      const projectId = dashboardProjectId(url);
+      const projectId = scopedProjectId(authenticatedCustomer, url);
       if (!projectId) { json(res, 409, { error: "select_one_instagram_project" }); return; }
       const project = store.getProject(projectId);
       if (!project) { json(res, 500, { error: "project_not_configured" }); return; }
@@ -362,9 +511,9 @@ export async function handleRequest(req: any, res: any) {
           !timingSafeEqual(expected, Buffer.from(signature.slice(7), "hex"))) {
         json(res, 403, { error: "invalid_signature" }); return;
       }
-      enqueue(JSON.parse(body.toString("utf8")));
+      if (process.env.INSTAGRAM_PROVIDER !== "zernio") enqueue(JSON.parse(body.toString("utf8")));
       json(res, 200, { ok: true });
-      void drain().catch(() => console.error("Inbox drain failed"));
+      if (process.env.INSTAGRAM_PROVIDER !== "zernio") void drain().catch(() => console.error("Inbox drain failed"));
     } catch (error) {
       json(res, error instanceof SyntaxError ? 400 : 500, { error: "webhook_failed" });
     }
@@ -460,12 +609,24 @@ export async function handleRequest(req: any, res: any) {
 
   // ---------- API: list pages ----------
   if (req.method === "GET" && path === "/api/pages") {
-    const pages = store.getPages().filter((page) => page.projectId).map(({ pageId, instagramAccountId, projectId }) => ({
-      pageId,
-      instagramAccountId,
-      projectId,
-      projectName: projectId ? store.getProject(projectId)?.name ?? pageId : pageId,
-    }));
+    const pages = authenticatedCustomer
+      ? (() => {
+        const project = store.getProject(authenticatedCustomer.projectId);
+        if (!project) return [];
+        if (process.env.INSTAGRAM_PROVIDER === "zernio") {
+          const account = db.prepare(`SELECT account_id FROM zernio_accounts WHERE project_id=? AND status='connected'
+            ORDER BY updated_at DESC LIMIT 1`).get(authenticatedCustomer.projectId);
+          return [{ pageId: `zernio:${authenticatedCustomer.projectId}`, instagramAccountId: account?.account_id,
+            projectId: authenticatedCustomer.projectId, projectName: project.name }];
+        }
+        const ownedPages = store.getPages().filter((page) => page.projectId === authenticatedCustomer.projectId);
+        return ownedPages.length ? ownedPages.map(({ pageId, instagramAccountId, projectId }) => ({
+          pageId, instagramAccountId, projectId: authenticatedCustomer.projectId, projectName: project.name,
+        })) : [{ pageId: `customer:${authenticatedCustomer.projectId}`, projectId: authenticatedCustomer.projectId, projectName: project.name }];
+      })()
+      : store.getPages().filter((page) => page.projectId).map(({ pageId, instagramAccountId, projectId }) => ({
+        pageId, instagramAccountId, projectId, projectName: projectId ? store.getProject(projectId)?.name ?? pageId : pageId,
+      }));
     json(res, 200, { pages });
     return;
   }
@@ -513,7 +674,9 @@ export async function handleRequest(req: any, res: any) {
 
   // ---------- API: list projects ----------
   if (req.method === "GET" && path === "/api/projects") {
-    json(res, 200, { projects: store.getAllProjects() });
+    json(res, 200, { projects: authenticatedCustomer
+      ? [store.getProject(authenticatedCustomer.projectId)].filter(Boolean)
+      : store.getAllProjects() });
     return;
   }
 
@@ -551,6 +714,10 @@ export async function handleRequest(req: any, res: any) {
       return;
     }
     const project = store.getProject(id);
+    if (authenticatedCustomer && id !== authenticatedCustomer.projectId) {
+      json(res, 404, { error: "project not found" });
+      return;
+    }
     if (!project) {
       json(res, 404, { error: "project not found" });
       return;

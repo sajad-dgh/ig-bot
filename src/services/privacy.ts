@@ -82,8 +82,16 @@ function purgeScope(account: string, sender: string, now: number) {
     }
   }
   const id = conversationId(account, sender);
+  const zernioAccount = account.replace(/^zernio:/, "");
+  const zernioThreads = db.prepare("SELECT conversation_id FROM zernio_conversations WHERE account_id=? AND sender_id=?")
+    .all(zernioAccount, sender).map((row: any) => String(row.conversation_id));
   removeCheckout.run(id);
   removeConversation.run(id);
+  // Zernio inbox rows use the same scoped conversation key but are held in
+  // provider-specific metadata tables; erase them with the rest of the chat.
+  db.prepare("DELETE FROM zernio_conversations WHERE account_id=? AND sender_id=?").run(zernioAccount, sender);
+  const deleteZernioMessages = db.prepare("DELETE FROM zernio_messages WHERE account_id=? AND conversation_id=?");
+  for (const conversation of zernioThreads) deleteZernioMessages.run(zernioAccount, conversation);
 }
 
 export function deleteFromDm(account: string, sender: string, received: number, mid: string, now: number) {
@@ -187,6 +195,11 @@ export function cleanup(now = Date.now()) {
       .run(now - requestDays * windowMs);
     db.prepare("UPDATE dm_inbox SET state='expired',text='' WHERE state='pending' AND received<=?").run(now - windowMs);
     db.prepare("DELETE FROM dm_inbox WHERE received<=? AND state!='processing'").run(now - inboxHours * 3600000);
+    db.prepare(`UPDATE zernio_events SET state='expired',payload=NULL WHERE state='pending' AND received_at<=?`)
+      .run(now - windowMs);
+    db.prepare("DELETE FROM zernio_events WHERE received_at<=?").run(now - requestDays * windowMs);
+    db.prepare("DELETE FROM zernio_messages WHERE created_at<=?").run(now - inboxHours * 3600000);
+    db.prepare("DELETE FROM zernio_conversations WHERE received_at<=?").run(now - windowMs);
     db.prepare("DELETE FROM checkouts WHERE created<=?").run(cutoff);
     const byAge = db.prepare(`SELECT id,state,updated,history,cart FROM conversations AS c WHERE updated<=? OR
       (account IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(c.history) WHERE json_extract(value,'$.at')<=?))`);

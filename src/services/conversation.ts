@@ -44,7 +44,7 @@ export async function handleIncomingDm(
   conv.projectId = projectId;
   let revision = previous?.revision;
   const isCurrent = () => opts.isCurrent() && store.getConversation(id)?.revision === revision;
-  const send = (reply: string) => sendDm(senderId, reply, { ...opts, isCurrent });
+  const send = (reply: string) => (opts.send ?? sendDm)(senderId, reply, { ...opts, isCurrent });
   const save = (checkout?: CheckoutSession, clear = false) => transaction(() => {
     if (!isCurrent()) return false;
     if (clear) clearCheckouts(id);

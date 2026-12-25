@@ -9,10 +9,10 @@ export interface SendOpts {
   receivedAt: number;
   isCurrent: () => boolean;
   onAttempt: () => void;
+  send?: (recipientId: string, text: string, opts: SendOpts) => Promise<SendResult>;
 }
 
 export async function sendDm(recipientId: string, text: string, opts: SendOpts): Promise<SendResult> {
-  if (!opts.pageId || !opts.pageAccessToken) return { state: "failed" };
   if (Buffer.byteLength(text) >= 1000) {
     let shortened = "";
     for (const char of text) {
@@ -21,6 +21,8 @@ export async function sendDm(recipientId: string, text: string, opts: SendOpts):
     }
     text = shortened.trimEnd() + "…";
   }
+  if (opts.send) return opts.send(recipientId, text, opts);
+  if (!opts.pageId || !opts.pageAccessToken) return { state: "failed" };
   const path = isInstagramToken(opts.pageAccessToken) ? "me/messages" : opts.pageId + "/messages";
   if (!opts.isCurrent()) return { state: "suppressed" };
   if (!withinWindow(opts.receivedAt)) return { state: "expired" };

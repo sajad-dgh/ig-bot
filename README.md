@@ -12,6 +12,48 @@ On this host, run `bash start-penguin.sh` from `/root/sajad-workspace`. It ignor
 4. Rerun `node --env-file=.env src/subscribe.ts --check` after rotating the token. It is read-only and prints which flow the token belongs to; drop `--check` to store the account and subscribe it to messages. The bot and the subscription command must use the same `DB_PATH` (default: `ig-bot.db` in the current directory). Existing databases require the separate migration/recovery opt-in below before the normal subscription command opens them.
 5. In development mode, use a **different account with an accepted app role** to send a new text DM such as “Hello” to @penguin.132550. Look for the reply in that same conversation. The dashboard's sample webhook does not prove delivery to an Instagram user.
 
+## Zernio v2 (opt-in)
+
+Meta remains the default provider. Zernio is enabled only when `INSTAGRAM_PROVIDER=zernio` is set on the backend and `VITE_INSTAGRAM_PROVIDER=zernio` is set when building the dashboard. The backend keeps all provider keys, OAuth verification, webhook verification and message writes server-side. The Zernio inbox APIs are `GET /api/zernio/conversations`, `GET /api/zernio/conversations/{conversationId}/messages?accountId=…`, and `POST /api/zernio/conversations/{conversationId}/messages` with `{ "accountId": "…", "message": "…" }` plus a stable UUID `Idempotency-Key`. The API checks project ownership and a recent incoming message before sending.
+
+Required backend environment:
+
+| Variable | Purpose |
+| --- | --- |
+| `ZERNIO_API_KEY` | Server-only API v2 bearer credential. Never set a `VITE_` equivalent. |
+| `ZERNIO_WEBHOOK_SECRET` | `whsec_…` signing secret returned by the v2 webhook create endpoint. |
+| `INSTAGRAM_PROVIDER` | `meta` (default) or `zernio`; controls which webhook worker can send replies. |
+| `ZERNIO_DASHBOARD_ORIGIN` | Optional exact HTTPS origin for the SPA and OAuth return. Defaults to `PUBLIC_BASE_URL`; HTTP localhost is allowed only for local development. |
+| `ADMIN_TOKEN` | Existing backend operator credential; server-side only, for optional administrator project invitations. |
+| `PUBLIC_BASE_URL` | Existing trusted HTTPS origin; Zernio webhook URL is this origin plus `/api/webhooks/zernio`. |
+| `AUTH_DEMO_MODE` | Optional `true` forces the dummy-code login (`12345`); `false` disables it. If omitted, demo login is automatically enabled when real SMS OTP credentials are incomplete. It accepts any valid Iranian phone number. |
+| `AUTH_OTP_SECRET` | Optional for demo mode. For real OTP mode, a stable secret of at least 32 characters for OTP and IP-rate-limit hashes. |
+| `KAVENEGAR_API_KEY` | Optional backend-only Kavenegar VerifyLookup key for real SMS OTP mode. |
+| `KAVENEGAR_OTP_TEMPLATE` | Optional approved Kavenegar verification template containing the `%token` placeholder. |
+| `TRUST_PROXY_HEADERS` | Set to `1` only when a trusted reverse proxy overwrites `X-Forwarded-For`; enables client-IP throttling behind that proxy. |
+
+Configure the Zernio workspace and webhook before enabling the feature:
+
+1. Back up the SQLite database and prepare the normal rollback procedure. The migration below only creates new tables; no deployment or destructive schema operation is performed by this change.
+2. Create one v2 endpoint once, with a fresh UUID idempotency key (generate it once with `uuidgen` and reuse it if the create call needs retrying). Subscribe only to the events handled here. Protect the response because it contains the signing secret:
+
+   ```sh
+   curl -X POST 'https://api.zernio.com/v2/webhooks' \
+     -H "Authorization: Bearer $ZERNIO_API_KEY" \
+     -H 'Content-Type: application/json' \
+     -H "Idempotency-Key: $WEBHOOK_CREATE_IDEMPOTENCY_KEY" \
+     -d '{"name":"6ft Instagram inbox","url":"https://6ft.ir/api/webhooks/zernio","events":["message.received","message.sent","message.failed","account.connected","account.disconnected"]}'
+   ```
+
+3. Store the returned `secret` as `ZERNIO_WEBHOOK_SECRET` in the backend service secret store. Do not paste it into the dashboard build or logs. Verify the created endpoint reports `payloadVersion: 2`.
+4. For a private demo, no SMS credentials are needed. The dummy-code mode is selected automatically when any of the real OTP settings are missing; backend `AUTH_DEMO_MODE=true` forces it, while `AUTH_DEMO_MODE=false` disables it. Set `INSTAGRAM_PROVIDER=zernio` and frontend `VITE_USE_MOCK_API=true`, `VITE_USE_BOT_CONFIG_API=true`, `VITE_INSTAGRAM_PROVIDER=zernio`. The Persian login page displays the fixed demo code `12345`; it sends no SMS. Successful demo login creates a real HttpOnly backend session and server-owned project, so the Zernio OAuth callback is still bound to that session/project. This mode is not customer authentication and must not be used on a public production deployment; anyone who knows the code can create a demo project.
+5. Customers in demo mode can proceed directly from the dashboard to **Connect Instagram** and authorize any account through Zernio OAuth. If an administrator needs the verified phone bound to an existing project, they can optionally call `POST /api/auth/invitations` with `Authorization: Bearer $ADMIN_TOKEN` and JSON `{ "phoneNumber": "09…", "projectId": "…" }`. The project ID is accepted only on this administrator endpoint; the browser never uses it as proof of identity. The legacy project-bound Zernio access-code route remains an optional administrator fallback.
+6. Set the backend provider flag to `zernio` only in the opt-in test environment and build the dashboard with `VITE_INSTAGRAM_PROVIDER=zernio`. The dashboard uses same-origin `/api` requests and the HttpOnly customer session, with a SPA fallback for `/instagram?provider=zernio`. Test connect, reconnect, disconnect, inbox history and sending within Instagram's 24-hour messaging window. Send signed webhook test/sample events and confirm they are acknowledged but never cause AI replies. Monitor Zernio delivery logs and backend event states. Only after this end-to-end check, keep/set `INSTAGRAM_PROVIDER=zernio`; rollback to Meta by setting it to `meta` and rebuilding the frontend with `VITE_INSTAGRAM_PROVIDER=meta`.
+
+`ADMIN_TOKEN` and `ZERNIO_API_KEY` are backend/operator credentials only. The customer dashboard no longer asks for or sends an admin bearer token; business, personality, settings, page-list and connection requests use the HttpOnly customer session, with the server deriving and enforcing the project scope.
+
+Additive SQLite tables are created with `CREATE TABLE IF NOT EXISTS` for customer accounts, phone-to-project invitations, hashed OTP challenges and rate limits, opaque login sessions, Zernio profiles/accounts/pending OAuth, API idempotency records, optional Zernio access-code sessions, manual-send outcome fences, webhook events and inbox metadata. The auth migration adds an `is_demo` flag to its new session table if needed; the webhook worker adds nullable `event_id` and `send_attempted` columns only to its newly introduced tables. No existing application table is dropped or rewritten. As with current startup behavior, an existing database is not opened without the explicit `ALLOW_EXISTING_DB_MIGRATIONS=1` approval; take and verify a backup before using that existing safety gate. `ALLOW_EXISTING_DB_CLEANUP=1` remains a separate opt-in for retention cleanup on existing databases.
+
 If no reply arrives, check the dashboard's webhook deliveries and the server logs. HTTP 403 on POST means the webhook signature didn't match the configured app secret. “Ignoring unregistered or ambiguous Instagram account” means the subscription command and bot need to use the same account and database, with an unambiguous account registration. Processing failures before a Send API attempt retry up to five times within the messaging window; an attempted send is not retried because Meta might already have accepted it. A successful Send API call means Meta accepted the message; it does not prove the recipient read it. Run one bot worker per database. Keep the database private: it contains the Page token and conversation history. Admin endpoints are disabled unless you set `ADMIN_TOKEN` and supply it as a bearer token; the non-persisting preview endpoint is separately rate-limited and does not require it.
 
 ## Meta app review material
